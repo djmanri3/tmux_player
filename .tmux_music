@@ -5,19 +5,17 @@
 # (Spotify, Chrome, Firefox, VLC, cmus, mpd, ...) by querying D-Bus directly.
 # No dependency on playerctl or tmux plugins.
 #
-# The bar shows a THUMBNAIL of the cover art: 12 columns of color BRAILLE
-# characters (each cell = 2x4 px, fg in tmux #[...] notation, 256 colors)
-# plus the song text.
-#
-# Installation in ~/.tmux.conf:
-#   set -g status-interval 5                                              # refresh (seconds)
-#   setw -ag status-format[1] "#[align=right]#($HOME/.tmux_music)  %A %Y-%m-%d %H:%M"
+# The cover spans the right edge of two or five status rows. See README for setup.
+#   set -g status 2
+#   set -g status-interval 5
+#   set -ag status-format[0] "#[align=right]#($HOME/.tmux_music top)"
+#   set -g status-format[1] "#[align=right]#($HOME/.tmux_music text)  %H:%M #($HOME/.tmux_music bottom)"
 #   run-shell -b "$HOME/.tmux_music daemon"                               # MPRIS poller
 #   bind M display-popup -E -T tmux-music "$HOME/.tmux_music popup"       # prefix+M -> cover art
 #
 # The poller (daemon) is needed because slow #() in tmux (python3+D-Bus)
 # never show their output: the daemon queries MPRIS in the background and
-# writes the final line to a cache; the #() in the bar just dumps the cache,
+# writes the status lines to a cache; the #() in the bar just dumps the cache,
 # so it responds instantly.
 #
 # Modes:
@@ -29,12 +27,12 @@
 export LC_ALL=${LC_ALL:-C.UTF-8}
 
 MAXLEN=60        # max width of the text in the status bar
-THUMB_W=12       # thumbnail width in the bar (braille columns; cell = 2x4 px)
+THUMB_W=4        # columns for a square cover across two status rows
 POLL=2           # seconds between poller polls and popup redraws
 COVER_W=40       # cover art width in the popup (columns)
 COVER_H=11       # cover art height in the popup (rows)
 CACHE_DIR=/tmp/tmux-music-covers   # http:// cover-art cache
-LINE_CACHE=/tmp/tmux-music-line    # final line for the bar (written by the daemon)
+LINE_CACHE=/tmp/tmux-music-line    # status lines for the bar (written by the daemon)
 LOCKFILE=/tmp/tmux-music.lock      # prevents duplicate pollers
 
 PYBIN="$(command -v python3 2>/dev/null || echo /usr/bin/python3)"
@@ -42,10 +40,8 @@ CHAFA="$(command -v chafa 2>/dev/null || true)"
 [ -z "$CHAFA" ] && [ -x "$HOME/.local/bin/chafa" ] && CHAFA="$HOME/.local/bin/chafa"
 
 # --- get metadata via MPRIS (D-Bus) -------------------------------------------
-# fetch_meta [0|1] — prints one TSV line with 6 fields:
-#   status<TAB>artist<TAB>title<TAB>album<TAB>artUrl<TAB>thumbnail
-# The thumbnail (field 6, only with argument 1) is the cover art in tmux
-# notation: braille dots (cell = 2x4 px) with #[fg=colourN]...#[default].
+# fetch_meta [0|1] — prints one TSV line:
+#   status<TAB>artist<TAB>title<TAB>album<TAB>artUrl<TAB>compact<TAB>top<TAB>bottom<TAB>five large rows
 # Walks all MPRIS players and picks the one with music:
 # Playing > Paused, discarding those that report no title.
 fetch_meta() {
@@ -107,11 +103,6 @@ for name in sorted(names):
 if not best:
     sys.exit(0)
 
-# --- color braille thumbnail in tmux notation (256 colors) --------------------
-# Each braille character occupies a 2x4 px cell (8 dots). The fg of the cell
-# is the average color of its "ink" dots (those that differ from the estimated
-# cover background); background dots are left empty. This way the thumbnail
-# preserves the SHAPE of the cover art, not just blocks of color.
 def thumbnail(art):
     if not want_thumb or not art:
         return ''
@@ -141,72 +132,33 @@ def thumbnail(art):
         return ''
     try:
         res = getattr(Image, 'Resampling', Image)
-        orig = Image.open(path).convert('RGB')
+        with Image.open(path) as image:
+            cover = image.convert('RGB')
 
-        # estimated background = average color of the cover's border (works
-        # for both light and dark cover backgrounds)
-        e = orig.resize((32, 32))
-        ep = list(e.getdata())
-        edge = ([ep[y * 32] for y in range(32)] + [ep[y * 32 + 31] for y in range(32)]
-                + [ep[x] for x in range(32)] + [ep[31 * 32 + x] for x in range(32)])
-        bg = tuple(sum(c[i] for c in edge) // len(edge) for i in range(3))
+        # One upper half block holds two pixels. tmux maps RGB to the
+        # terminal palette when the client lacks truecolor support.
+        def row(img, y):
+            cells = []
+            for x in range(img.width):
+                top = '#%02x%02x%02x' % img.getpixel((x, y))
+                bottom = '#%02x%02x%02x' % img.getpixel((x, y + 1))
+                cells.append(f'#[fg={top},bg={bottom}]▀')
+            return ''.join(cells) + '#[default]'
 
-        W = THUMB_W * 2                      # 2 px width per braille cell
-        px = list(orig.resize((W, 4), res.BOX).getdata())
-
-        def lum(c):
-            return 0.299 * c[0] + 0.587 * c[1] + 0.114 * c[2]
-
-        # xterm-256 palette: 16 basic + 6x6x6 color cube + 24 grays
-        pal = [(0,0,0),(128,0,0),(0,128,0),(128,128,0),(0,0,128),(128,0,128),
-               (0,128,128),(192,192,192),(128,128,128),(255,0,0),(0,255,0),
-               (255,255,0),(0,0,255),(255,0,255),(0,255,255),(255,255,255)]
-        for r in (0, 95, 135, 175, 215, 255):
-            for g in (0, 95, 135, 175, 215, 255):
-                for b in (0, 95, 135, 175, 215, 255):
-                    pal.append((r, g, b))
-        for i in range(24):
-            v = 8 + 10 * i
-            pal.append((v, v, v))
-        def nearest(c):
-            bd, bi = None, 0
-            for i, p in enumerate(pal):
-                d = (c[0]-p[0])**2 + (c[1]-p[1])**2 + (c[2]-p[2])**2
-                if bd is None or d < bd:
-                    bd, bi = d, i
-            return bi
-
-        # braille dots: left col. top->bottom = 0x01,0x02,0x04,0x40;
-        #               right col. top->bottom = 0x08,0x10,0x20,0x80
-        DOTS = (0x01, 0x02, 0x04, 0x40, 0x08, 0x10, 0x20, 0x80)
-        THR2 = 60 * 60                       # min squared distance to count as "ink"
-
-        out = []
-        for x in range(THUMB_W):
-            bits, inks = 0, []
-            for dy in range(4):
-                for dx in range(2):
-                    c = px[dy * W + x * 2 + dx]
-                    if ((c[0]-bg[0])**2 + (c[1]-bg[1])**2 + (c[2]-bg[2])**2
-                            > THR2):
-                        bits |= DOTS[dy * 2 + dx]
-                        inks.append(c)
-            if not bits:
-                out.append('\u2800')         # cell = cover background
-                continue
-            n = len(inks)
-            col = tuple(sum(c[i] for c in inks) // n for i in range(3))
-            if lum(col) < 110:               # lighten dark inks (dark bar)
-                col = tuple(int(col[i] + (255 - col[i]) * 0.3) for i in range(3))
-            out.append('#[fg=colour%d]%s'
-                       % (nearest(col), chr(0x2800 + bits)))
-        out.append('#[default]')
-        return ''.join(out)
+        full = cover.resize((THUMB_W, 4), res.LANCZOS)
+        compact = cover.resize((THUMB_W, 2), res.LANCZOS)
+        # Five is the maximum number of status rows in tmux.
+        large = cover.resize((10, 10), res.LANCZOS)
+        rows = [row(compact, 0), row(full, 0), row(full, 2)]
+        rows.extend(row(large, y) for y in range(0, 10, 2))
+        return '\t'.join(rows)
     except Exception:
         return ''
 
 status, artists, title, album, art = best[1:]
-print('\t'.join((status, artists, title, album, art, thumbnail(art))))
+fields = [s.replace('\t', ' ').replace('\n', ' ').replace('\r', ' ')
+          for s in (status, artists, title, album, art)]
+print('\t'.join(fields + [thumbnail(art)]))
 PY
 }
 
@@ -236,22 +188,27 @@ bar_line() { # $1 = TSV line from fetch_meta 1 (empty -> prints nothing)
     [ -n "$album" ] && text="$text · $album"
 
     text="$(trunc "$text" "$MAXLEN")"
-    if [ -n "$thumb" ]; then
-        printf '%s %s\n' "$thumb" "$text"       # thumbnail + text
-    else
-        printf '%s\n' "$text"                   # no cover art: text only
-    fi
+    # Keep all views of the same track together for an atomic cache update.
+    printf '%s%s\n' "${thumb:+$thumb }" "$text"
+    printf '%s\n' "$text"
+    cut -s -f7- <<<"$line" | tr '\t' '\n'
 }
 
-# --- status-bar mode: dump the poller's cache (instant) ----------------------
 mode_status() {
-    [ -f "$LINE_CACHE" ] && cat "$LINE_CACHE"
+    local row=1
+    case "$1" in
+        text)   row=2 ;;
+        top)    row=3 ;;
+        bottom) row=4 ;;
+        cover[1-5]) row=$((4 + ${1#cover})) ;;
+    esac
+    [ -f "$LINE_CACHE" ] && sed -n "${row}p" "$LINE_CACHE"
     return 0
 }
 
 # --- daemon mode: background poller that feeds the cache ----------------------
 # Launched by tmux with: run-shell -b "$HOME/.tmux_music daemon"
-# Queries MPRIS every POLL seconds and writes the final line to $LINE_CACHE
+# Queries MPRIS every POLL seconds and writes the status lines to $LINE_CACHE
 # atomically (tmp + mv) only if it changes; uses flock to avoid duplicate pollers.
 mode_daemon() {
     if command -v flock >/dev/null 2>&1; then
@@ -321,5 +278,5 @@ mode_popup() {
 case "${1:-}" in
     popup)  mode_popup ;;
     daemon) mode_daemon ;;
-    *)      mode_status ;;
+    *)      mode_status "${1:-}" ;;
 esac

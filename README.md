@@ -3,18 +3,15 @@
 Music widget for **tmux** in a single file (`.tmux_music`), in the style of
 `.tmux_kube`. Shows in the status bar the song playing in **any MPRIS player**
 on the system (Spotify, Chrome/Chromium, Firefox, VLC, cmus, mpd, …) by
-querying D-Bus directly, with a **color braille cover-art thumbnail** and the
+querying D-Bus directly, with a **color cover-art thumbnail** and the
 track text. Press `prefix + M` to open a *popup* with the cover art at full size.
 
 No dependency on `playerctl`, `mpc`, or third-party tmux plugins: just a single
 bash script + a Python block that speaks MPRIS over D-Bus.
 
-```
- ⣿⡇⣿⣟⢻⡇ ⢿⣉ Huge Breakdown — MANSA · Huge Breakdown
- └────────┘ └──────────────────────────────────────────────┘
-  thumbnail     title — artist · album
-  (color braille)
-```
+The five-row layout shows a 10×10 pixel preview at the right edge of the bar.
+Each `▀` cell uses separate foreground and background colors for the upper
+and lower pixels. tmux maps RGB colors to the terminal palette as needed.
 
 ---
 
@@ -22,13 +19,12 @@ bash script + a Python block that speaks MPRIS over D-Bus.
 
 - **Single MPRIS source** (D-Bus / `org.mpris.MediaPlayer2`). Automatically
   picks the player with music: `Playing` takes priority over `Paused`.
-- **Thumbnail in the bar**: 12 columns of color braille dots (each cell =
-  2×4 px, 256 colors). Preserves the *shape* of the cover, not just blocks.
+- **Cover art** at 10×10 (five rows), 4×4 (two rows) or 4×2 (one row).
 - **Bar text** truncated to 60 characters (`♫` if playing, `⏸` if paused).
 - **Popup** (`prefix + M`) with the cover art rendered via `chafa` + metadata;
   closes on any key.
 - **Cache + poller architecture**: the `daemon` queries MPRIS in the background
-  and writes the final line to a cache; the bar's `#()` just dumps the cache,
+  and writes the rendered rows to a cache; the bar's `#()` just dumps the cache,
   so it responds instantly (slow `#()` in tmux never show their output).
 - Single file, no plugins, no tmux dependencies.
 
@@ -51,8 +47,7 @@ bash script + a Python block that speaks MPRIS over D-Bus.
 
 | Dependency | For | If missing… |
 |---|---|---|
-| **python3-pillow** (PIL) | Draw the braille thumbnail in the bar. | Bar shows text only, no thumbnail. |
-| **Braille font** (U+2800–U+28FF) | Render the dots `⠁⠃⡇…` in the terminal. | Thumbnail looks like boxes/spaces. |
+| **python3-pillow** (PIL) | Draw the color thumbnail in the bar. | Bar shows text only, no thumbnail. |
 | **chafa** | Paint the cover art in the popup. | Popup shows text only. |
 | **curl** | Download `http(s)://` cover art in the popup. | Only affects online covers (`file://` still works). |
 | **flock** (`util-linux`) | Prevent duplicate pollers. | Script detects it and continues without locking. |
@@ -71,19 +66,6 @@ Example (Debian/Ubuntu):
 ```sh
 sudo apt install python3-gi python3-pil chafa curl util-linux
 ```
-
-### Braille font
-
-The thumbnail uses braille dots (U+2800–U+28FF). Install any font that covers
-them — **Nerd Fonts** (JetBrainsMono, FiraCode, Agave…), or fonts like
-DejaVu/Noto usually include them. Check which fonts you have installed:
-
-```sh
-fc-list :charset=2800        # list fonts with braille dot U+2800
-```
-
-And set that font in your terminal (e.g. `AgaveNerdFontMono` or `JetBrainsMonoNerdFont`).
-If the thumbnail looks like boxes, your active font doesn't include the braille block.
 
 ---
 
@@ -116,8 +98,9 @@ Add these lines to your `~/.tmux.conf`:
 set -g status 2                                                  # enable the 2nd status bar
 set -g status-interval 5                                          # bar refresh (seconds)
 
-# Music on the 2nd bar, right-aligned (+ clock).
-setw -g status-format[1] "#[align=right]#($HOME/.tmux_music)  %A %Y-%m-%d %H:%M"
+# Append the top half after any existing first-row content.
+set -ag status-format[0] "#[align=right]#($HOME/.tmux_music top)"
+set -g status-format[1] "#[align=right]#($HOME/.tmux_music text)  %A %Y-%m-%d %H:%M #($HOME/.tmux_music bottom)"
 
 # Background MPRIS poller (required: slow #() never show output).
 run-shell -b "$HOME/.tmux_music daemon"
@@ -135,19 +118,34 @@ prefix + r        # or:  tmux source-file ~/.tmux.conf
 The `daemon` starts automatically via `run-shell -b` on reload. Within 1–2 seconds
 the bar starts showing the song.
 
-### If you already have a second bar configured
+When upgrading, stop the old poller before reloading so the new one can
+acquire the lock. Use `pgrep -af '[.]tmux_music daemon'` to identify it.
 
-If your `~/.tmux.conf` already uses `status-format[1]` for something else, don't
-replace it: simply insert `#($HOME/.tmux_music)` wherever you want on that line.
-For example, to place it on the right of an existing bar:
+### Higher resolution in Cutefish
+
+For a 10×10 cover, replace the two-row layout above with the following
+settings. Keep the poller, refresh interval and popup binding. This uses
+three additional lines of terminal space. The cover is drawn with colored
+half blocks and needs no graphics protocol or floating window.
 
 ```tmux
-setw -ag status-format[1] "#[align=right]#($HOME/.tmux_music)"
+set -g status 5
+set -ag status-format[0] "#[align=right]#($HOME/.tmux_music cover1)"
+set -g status-format[1] "#[align=right]#($HOME/.tmux_music cover2)"
+set -g status-format[2] "#[align=right]#($HOME/.tmux_music text)  #($HOME/.tmux_music cover3)"
+set -g status-format[3] "#[align=right]#($HOME/.tmux_music cover4)"
+set -g status-format[4] "#[align=right]%A %Y-%m-%d %H:%M #($HOME/.tmux_music cover5)"
 ```
+
+### If you already have two rows configured
+
+Keep the existing content. Use `#($HOME/.tmux_music text)` for the song
+and put the `top` and `bottom` commands at the far right of their respective
+rows. Both halves must end in the same column.
 
 ### If you prefer a single bar
 
-Without `status 2`, you can put the music on the single bar via `status-right`:
+Omit the two `status-format` commands and `status 2`. Then you can put the music on the single bar via `status-right`:
 
 ```tmux
 set -g status-right "#($HOME/.tmux_music)  %A %H:%M"
@@ -170,13 +168,13 @@ Editable parameters at the top of `.tmux_music`:
 | Variable | Default | Meaning |
 |---|---|---|
 | `MAXLEN` | `60` | Max width of the text in the bar. |
-| `THUMB_W` | `12` | Thumbnail width (braille columns; cell = 2×4 px). |
+| `THUMB_W` | `4` | Thumbnail width for one or two rows. |
 | `POLL` | `2` | Seconds between poller polls and popup redraws. |
 | `COVER_W` / `COVER_H` | `40` / `11` | Cover art size in the popup. |
 
 Files created in `/tmp` (safe to delete):
 
-- `/tmp/tmux-music-line` — final line read by the bar.
+- `/tmp/tmux-music-line` — compact view, track text and cover rows for both layouts.
 - `/tmp/tmux-music-covers/` — `http://` cover-art cache.
 - `/tmp/tmux-music.lock` — anti-duplicate lock for the poller.
 
@@ -193,8 +191,8 @@ Files created in `/tmp` (safe to delete):
 
 - **Text shows but no thumbnail** → `python3-pil`/`python3-pillow` is missing.
 
-- **Thumbnail looks like boxes or spaces** → your terminal font doesn't cover
-  braille. Install a Nerd Font (or similar) and check with `fc-list :charset=2800`.
+- **Thumbnail looks like boxes** → use a terminal font with the upper half
+  block character (`▀`, U+2580).
 
 - **Popup doesn't show the cover art** → `chafa` is missing (and `curl` if the
   cover is `http(s)://`).
@@ -208,9 +206,8 @@ Files created in `/tmp` (safe to delete):
 
 1. `run-shell -b … daemon` launches the **poller** in the background.
 2. Every `POLL` seconds it queries **MPRIS** over D-Bus, picks the player with
-   music, downloads/resolves the cover art and converts it to **color braille**
-   (tmux `#[fg=colourN]…#[default]` notation).
-3. Writes the final line to `/tmp/tmux-music-line` **atomically** (tmp + mv),
+   music, downloads/resolves the cover art and resizes it with Pillow.
+3. Writes all rows to `/tmp/tmux-music-line` **atomically** (tmp + mv),
    and only if it changes; uses `flock` to prevent duplicate pollers.
 4. The bar's `#($HOME/.tmux_music)` just **dumps the cache** → instant.
 5. `prefix + M` runs **popup** mode, which fetches the metadata and paints the
